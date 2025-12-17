@@ -1,0 +1,232 @@
+---
+title: Same-day ART analysis
+output: html_document
+params:
+  exclude_days: 30
+  grace_pd_days: 7
+  admin_cens_day: 450
+  denom_model_formula: "1",
+  num_model_formula: "1",
+  right_cens_model_formula: "1",
+  n_boot: 1000
+  run_bootstrap: TRUE
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      error = TRUE,
+                      message = FALSE,
+                      warning = FALSE)
+library(fastverse)
+library(tidyverse)
+library(future.apply)
+library(progressr)
+set.seed(404)
+
+ncores <- parallel::detectCores()
+ncores_for_future <- ncores - 1
+future::plan('multisession', workers = ncores_for_future)
+here::i_am("example_analysis.Rmd")
+```
+
+# Loading data
+
+First, we read in a dataset summarizing each participant's data by day that was created previously.
+
+```{r data-load}
+weekly_records_data <- fread(here::here("data/weekly_records_data.csv"))
+```
+
+Next, we exclude early cases of TB, who have different ART prescription guidelines. Here, we are using the `exclude_days` variable from `params` specified in the header. This value can be changed in the header of the R Markdown document to run a sensitivity analysis with a different window for TB case exclusion. The default value is 7 days.
+
+```{r exclude-early-tb}
+early_tb <- daily_records_data$tb_day != 99999 & daily_records_data$tb_day <= params$exclude_week
+daily_records_data_exclude <- daily_records_data[!early_tb,]
+```
+
+Next, we remove rows from the daily records data that are after the end of our defined follow-up period. This value can also be changed in the header of the R Markdown document and defaults to 450 days (i.e., 15 months).
+
+```{r remove-weeks-after-admin-censoring}
+daily_records_data_exclude <- daily_records_data_exclude[
+  day <= params$admin_cens_day, 
+]
+daily_records_data_exclude$admin_cens_day <- params$admin_cens_day
+```
+
+After this step, we have a data set that is ready for analysis.
+
+# Fitting propensity models
+
+Now we are ready to fit the propensity score models.
+
+```{r fit-propensity-models}
+source(here::here("code/fit_propensity_models.R"))
+
+propensity_model_time <- system.time({
+	propensity_output <- fit_propensity_models(
+	  daily_records_data = daily_records_data_exclude,
+	  grace_pd_days = params$grace_pd_days,
+	  denom_model_formula = denom_model_formula,
+	  num_model_formula = num_model_formula,
+	  right_cens_model_formula = right_cens_model_formula
+	)
+})
+```
+
+# Creating cloned data
+
+Next we created the "cloned" data set.
+
+```{r, create-cloned-data}
+source(here::here("code/create_cloned_data_set.R"))
+
+cloned_data_set_time <- system.time({
+	cloned_data_sets <- create_cloned_data_set(
+	  propensity_output
+	)
+})
+```
+
+# Fitting MSMs
+
+In the next code chunk, we define the model formulas that are used to fit the MSMs.
+
+```{r, define-msm-formulas}
+msm_formula <- "splines::ns(day, 3) + z"
+```
+
+Now we fit MSMs for the endpoints of interest.
+
+```{r, fit-tb-msm}
+source(here::here("code/fit_msm.R"))
+
+msm_fit_time <- system.time({
+	msm_fit_retention <- fit_msm(
+	  cloned_data_set = cloned_data_sets$retention,
+	  msm_formula = msm_formula,
+	  return_msm_model = TRUE,
+	  return_msm_vcov = FALSE,
+	  gee = FALSE
+	)
+
+	cat(
+		"Coefficients for the TB model: ",
+		msm_fit_tb$msm_coef
+	)
+
+	msm_fit_death <- fit_msm(
+	  cloned_data_set = cloned_data_sets$death,
+	  msm_formula = msm_formula,
+	  return_msm_model = TRUE,
+	  return_msm_vcov = TRUE,
+	  gee = TRUE  
+	)
+
+	cat(
+		"Coefficients for the death model: ",
+		msm_fit_death$msm_coef
+	)
+})
+
+```
+
+# Summarizing outputs of MSMs
+
+The following code conversts the MSM output into estimates of cumulative incidence.
+
+```{r summarize-cum-inc}
+source(here::here("code/primary_analysis/compute_cuminc.R"))
+
+cuminc_time <- system.time({
+	cuminc <- compute_cuminc(
+		msm_fit_retention = msm_fit_retention,
+		msm_fit_death = msm_fit_death,
+		max_day = params$admin_cens_dau
+	)
+})
+```
+
+# Bootstrapping
+
+Now we are ready to run the bootstrap code to get confidence intervals for all results. This code will take quite some time to run. First, we can compute an estimated time.
+
+```{r estimate-time-bootstrap}
+time_one_run <- propensity_model_time['elapsed'] + cloned_data_set_time['elapsed'] + 
+	msm_fit_time['elapsed'] + + cuminc_time['elapsed']
+estimated_time <- (time_one_run * params$n_boot) / (ncores_for_future)
+cat(
+  "Estimated time to complete bootstrap: ", estimated_time
+)
+```
+
+```{r fit-bootstrap, eval = params$run_bootstrap}
+source(here::here("code/primary_analysis/bootstrap.R"))
+
+bootstrap_results <- run_bootstrap(
+	nboot = params$n_boot,
+	# ensure all these inputs are same as above!
+  daily_records_data = daily_records_data_exclude,
+  grace_pd_days = params$grace_pd_days,
+  denom_model_formula = denom_model_formula,
+  num_model_formula = num_model_formula,
+  right_cens_model_formula = right_cens_model_formula,
+  admin_cens_days = params$admin_cens_day, 
+  # input all msm formulas that are of interest
+  msm_formula_retention = msm_formula,
+  msm_formula_death = msm_formula
+)
+```
+
+After the bootstrap process has completed, we save the results to ensure results are not lost. E.g.,
+
+```{r save-bootstrap, eval = params$run_bootstrap}
+saveRDS(
+	bootstrap_results,
+	here::here("data/bootstrap_results.rds")
+)
+```
+
+Finally, confidence intervals and other relevant information for inference can be obtained using the `get_bootstrap_ci` function.
+
+```{r bootstrap_ci, eval = params$run_bootstrap}
+bootstrap_ci <- get_bootstrap_ci(bootstrap_results)
+```
+
+# Saving all results
+
+The final set of outputs can be combined into a `list` named `results` that combines the `propensity_output`, `cf_init_dist`, `msm_fit`, `cuminc`, `bootstrap_results`, and `bootstrap_ci` objects. The code below tries to reduce the size of these objects as much as possible prior to saving.
+
+```{r combine_results, eval = params$run_bootstrap}
+# Null out parts of propensity_output no longer needed
+propensity_output$daily_records_data <- NULL
+propensity_output[["models"]][["denom_model"]]$qr <- NULL
+propensity_output[["models"]][["num_model"]]$qr <- NULL
+propensity_output[["models"]][["cens_model_tb"]]$qr <- NULL
+propensity_output[["models"]][["cens_model_death"]]$qr <- NULL
+
+# Combine MSMs and null out parts no longer needed
+models <- mget(ls(pattern = paste0("^", "msm")))
+for(i in seq_len(length(models))){
+  models[[i]][["msm_model"]]$qr <- NULL
+}
+
+# Combine cumulative incidences
+cumincs <- mget(ls(pattern = paste0("^", "cuminc")))
+
+# Combine all results
+results <- mget(c(ls(pattern = paste0("^", "propensity")),
+                  ls(pattern = paste0("^", "cf_init")),
+                  ls(pattern = paste0("^", "models")),
+                  ls(pattern = paste0("^", "cumincs")),
+                  ls(pattern = paste0("^", "bootstrap_r")),
+                  ls(pattern = paste0("^", "bootstrap_ci"))))
+```
+
+The results can be saved in `.rds` format, as shown below.
+
+```{r save_results, eval = params$run_bootstrap}
+saveRDS(
+	results,
+	here::here("data/same_day_art_results.rds")
+)
+```
